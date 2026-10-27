@@ -45,8 +45,11 @@ def enabled() -> bool:
     return _PATH is not None
 
 
-def emit(kind: str, **fields: object) -> None:
-    """Append one event line; a no-op unless ``TT_SCHED_EVENT_LOG`` is set."""
+def emit(event: str, **fields: object) -> None:
+    """Append one event line; a no-op unless ``TT_SCHED_EVENT_LOG`` is set.
+    The first parameter is positional-only in effect: a field may be named
+    ``kind`` (the forward events' ``kind=prefill|decode``), so it must not
+    share the parameter's name."""
     global _FILE
     if _PATH is None:
         return
@@ -54,7 +57,7 @@ def emit(kind: str, **fields: object) -> None:
     if _FILE is None:
         _FILE = open(_PATH, "a", buffering=1)  # noqa: SIM115 - kept open for the process's life
         _FILE.write(f"{now:.6f} open wall={time.time():.6f} pid={os.getpid()}\n")
-    _FILE.write(f"{now:.6f} {kind} " + " ".join(f"{k}={v}" for k, v in fields.items()) + "\n")
+    _FILE.write(f"{now:.6f} {event} " + " ".join(f"{k}={v}" for k, v in fields.items()) + "\n")
 
 
 def ids(req_ids: Iterable[str]) -> str:
