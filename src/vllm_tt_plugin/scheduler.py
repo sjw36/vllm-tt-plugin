@@ -13,7 +13,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import RequestQueue, create_request_queue
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
-from vllm_tt_plugin import sched_events
+from vllm_tt_plugin import decode_groups, sched_events
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin import sched_defer_final, sched_final_step
 from vllm_tt_plugin.sched_defer_final import DeferFinalPolicy
@@ -58,6 +58,7 @@ KNOWN_SCHED_FLAGS = frozenset(
         "TT_SCHED_RELEASE_FIRST",
         "TT_SCHED_FINAL_STEP",
         "TT_SCHED_PREFILL_WAVE",
+        "TT_SCHED_DECODE_GROUPS",
     }
 )
 
@@ -185,6 +186,20 @@ class TTScheduler(AsyncScheduler):
                 "TT scheduler prefill wave: up to %d whole prompts a prefill step",
                 self._wave_admit,
             )
+        # TT_SCHED_DECODE_GROUPS (decode_groups): one fixed group of the
+        # running decodes a decode step, never one in flight; None unless the
+        # variable is set. Refused with the policies that shape a cohort's
+        # decode steps.
+        self._groups = decode_groups.DecodeGroupPolicy.from_env(
+            max_num_seqs=self.max_num_running_reqs
+        )
+        if self._groups is not None:
+            if self._defer is not None or self._interleave is not None:
+                raise ValueError(
+                    "TT_SCHED_DECODE_GROUPS does not compose with "
+                    "TT_SCHED_DEFER_FINAL or TT_SCHED_INTERLEAVE"
+                )
+            logger.info("TT scheduler decode groups: %s", self._groups.describe())
         if self._defer is not None:
             if self._interleave is not None:
                 raise ValueError("TT_SCHED_DEFER_FINAL and TT_SCHED_INTERLEAVE do not compose")
@@ -203,6 +218,11 @@ class TTScheduler(AsyncScheduler):
     def _defer_policy(self):
         """The deferred-final policy, or None (a scheduler built without ``__init__``, as the unit tests do)."""
         return getattr(self, "_defer", None)
+
+    @property
+    def _group_policy(self):
+        """The decode-group policy, or None (as above)."""
+        return getattr(self, "_groups", None)
 
     @property
     def _release_policy(self):
@@ -307,7 +327,11 @@ class TTScheduler(AsyncScheduler):
                 return self._finalize_scheduler_output(result)
             return self._finalize_scheduler_output(prefill_result)
 
-        # No pending prefill work in default mode: run decode-only naturally.
+        # No pending prefill work in default mode: run decode-only naturally
+        # (under TT_SCHED_DECODE_GROUPS, one group: _schedule_decode_only).
+        if self._group_policy is not None:
+            result = self._schedule_decode_only()
+            return self._finalize_scheduler_output(result)
         result = super().schedule()
         return self._finalize_scheduler_output(result)
 
@@ -365,6 +389,8 @@ class TTScheduler(AsyncScheduler):
         self, scheduler_output: SchedulerOutput
     ) -> SchedulerOutput:
         # Count scheduled work, not schedule() calls: every path ends here.
+        if self._group_policy is not None:
+            self._group_policy.observe(scheduler_output)
         if self._interleave is not None:
             self._interleave.observe(scheduler_output, self.requests, len(self.waiting))
         if self._defer_policy is not None:
@@ -552,14 +578,25 @@ class TTScheduler(AsyncScheduler):
         merged back into the original queues afterwards.
         """
         partial_prefills = [r for r in self.running if r.is_prefill_chunk]
+        # TT_SCHED_DECODE_GROUPS: only the chosen group's requests are visible
+        # (decode_groups.DecodeGroupPolicy.pick: none in flight); the others
+        # are hidden as the partial prefills are, and the running order kept.
+        groups = self._group_policy
+        order = list(self.running) if groups is not None else None
+        hidden_decodes: list[Request] = []
+        if groups is not None:
+            decodes = [r for r in self.running if not r.is_prefill_chunk]
+            chosen = groups.pick(decodes)
+            hidden_decodes = [r for r in decodes if r not in chosen]
 
         saved_waiting = self.waiting
         saved_skipped = getattr(self, "skipped_waiting", None)
         self.waiting = create_request_queue(self.policy)
         if saved_skipped is not None:
             self.skipped_waiting = create_request_queue(self.policy)
-        if partial_prefills:
-            self.running = [r for r in self.running if not r.is_prefill_chunk]
+        if partial_prefills or hidden_decodes:
+            hide = set(map(id, partial_prefills + hidden_decodes))
+            self.running = [r for r in self.running if id(r) not in hide]
         try:
             result = super().schedule()
             # A partial prefill in a decode batch would join its decode slot
@@ -577,7 +614,10 @@ class TTScheduler(AsyncScheduler):
                     saved_skipped.prepend_requests(self.skipped_waiting)
                 self.skipped_waiting = saved_skipped
             self.waiting = saved_waiting
-            if partial_prefills:
+            if order is not None:
+                kept = set(map(id, self.running + partial_prefills + hidden_decodes))
+                self.running = [r for r in order if id(r) in kept]
+            elif partial_prefills:
                 self.running.extend(partial_prefills)
         return result
 
@@ -625,6 +665,8 @@ class TTScheduler(AsyncScheduler):
         return outputs
 
     def _free_request(self, request: Request, *args, **kwargs):
+        if self._group_policy is not None:
+            self._group_policy.drop(request.request_id)
         if sched_events.enabled():
             sched_events.emit(
                 "finish",

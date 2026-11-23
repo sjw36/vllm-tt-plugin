@@ -8,7 +8,7 @@ logger = init_tt_logger(__name__)
 
 def register() -> None:
     """Register TT models, reasoning parsers and tool parsers in every vLLM process."""
-    from vllm_tt_plugin import detok_prime
+    from vllm_tt_plugin import decode_groups, detok_prime
     from vllm_tt_plugin.model_registry import register_tt_models_from_plugin
 
     register_tt_models_from_plugin()
@@ -18,6 +18,10 @@ def register() -> None:
     # tail; installed here because the API server process, where the
     # detokenizer runs, loads general plugins and no platform code.
     detok_prime.install()
+    # TT_SCHED_DECODE_GROUPS: the engine's batch queue at the groups' depth;
+    # installed here because vLLM loads general plugins in the engine process
+    # before EngineCore reads VllmConfig.max_concurrent_batches.
+    decode_groups.install()
 
 
 def _register_tt_reasoning_parsers() -> None:

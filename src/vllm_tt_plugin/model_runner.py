@@ -53,7 +53,7 @@ from vllm_tt_plugin.input_batch import (
     build_cached_request_state,
     clone_torch_generator,
 )
-from vllm_tt_plugin import sched_events, sched_final_step
+from vllm_tt_plugin import decode_groups, sched_events, sched_final_step
 from vllm_tt_plugin.lane_scheduler import get_tt_step_plan
 from vllm_tt_plugin.loader import TTModelLoader
 from vllm_tt_plugin.logger import init_tt_logger
@@ -242,6 +242,23 @@ class TTModelRunner:
         self._pending_async_overlap_ok: deque[bool] = deque()
         self._completed_decode_steps: deque[CompletedDecodeStep] = deque()
         self.async_decode = TTAsyncDecodeController(self)
+        # TT_SCHED_DECODE_GROUPS (decode_groups): the engine keeps that many
+        # one-group decode steps in flight; a decode step drains none of them,
+        # a prefill step drains all first (``_execute_model_groups``)
+        self.decode_groups = decode_groups.value()
+        self._prefill_decode_groups: list[int] | None = None
+        if self.decode_groups is not None:
+            if not self.non_dp_async_scheduling:
+                raise ValueError(
+                    f"{decode_groups.ENV}={self.decode_groups} needs async scheduling "
+                    "(a model declaring supports_async_decode) at data_parallel_size 1"
+                )
+            depth = vllm_config.max_concurrent_batches
+            if depth < self.decode_groups:
+                raise ValueError(
+                    f"{decode_groups.ENV}={self.decode_groups}: the engine's batch "
+                    f"queue holds {depth} (decode_groups.install not run here?)"
+                )
         self.tt_data_parallel_size = get_tt_data_parallel_size(vllm_config)
         self.tt_max_batch_size = get_tt_max_batch_size(vllm_config)
         self.tt_per_lane_max_num_seqs = get_tt_per_lane_max_num_seqs(vllm_config)
@@ -1427,6 +1444,7 @@ class TTModelRunner:
         self,
         scheduler_output: SchedulerOutput,
         grammar_output: GrammarOutput | None,
+        drain_on_layout_change: bool = True,
     ) -> TTModelInput | None:
         """
         Update internal state with the scheduler output and build
@@ -1451,7 +1469,7 @@ class TTModelRunner:
         # step is therefore not steady-decode eligible, so drain pending decodes to
         # ensure updated host inputs. No-op when the flag was already set before the
         # step (the caller's drain decision covered it) or when nothing is pending.
-        if self._decode_layout_changed_since_last_decode:
+        if self._decode_layout_changed_since_last_decode and drain_on_layout_change:
             self.async_decode.wait_for_all_pending_async_steps()
 
         # Prepare model inputs only
@@ -1646,6 +1664,8 @@ class TTModelRunner:
         # shaping); the generic path below stays lane-agnostic.
         if get_tt_step_plan(scheduler_output) is not None:
             return self._execute_lane_step(scheduler_output)
+        if getattr(self, "decode_groups", None) is not None:
+            return self._execute_model_groups(scheduler_output)
 
         # Apply any decode steps that have already completed on the async
         # thread. In steady decode mode we intentionally allow one step of
@@ -1699,6 +1719,83 @@ class TTModelRunner:
             )
             fwd = self._forward_with_model_input(model_input)
             sched_events.emit("forward_end", kind=kind, b=num_reqs)
+        self._pending_samples.append(partial(self._finish_nondp_sync, fwd=fwd))
+        return None
+
+    def _pending_async_req_ids(self) -> set[str]:
+        """The requests of every decode step submitted and not yet read back."""
+        with self._steady_decode_lock:
+            steps = [s for s in self._pending_async_steps if not s.is_resolved()]
+        ids: set[str] = set()
+        for step in steps:
+            context = getattr(step, "_context", None)
+            if context is not None:
+                ids.update(context.req_ids)
+        return ids
+
+    def _is_prompt_step(self, scheduler_output: SchedulerOutput) -> bool:
+        """Whether the step prefills: a new or resumed request, or a scheduled
+        request whose prompt is not yet computed."""
+        cached = scheduler_output.scheduled_cached_reqs
+        if scheduler_output.scheduled_new_reqs or cached.resumed_req_ids:
+            return True
+        for i, req_id in enumerate(cached.req_ids):
+            state = self.requests.get(req_id)
+            prompt = len(state.prompt_token_ids or ()) if state is not None else 0
+            if cached.num_computed_tokens[i] < prompt:
+                return True
+        return False
+
+    def _execute_model_groups(
+        self,
+        scheduler_output: SchedulerOutput,
+    ) -> ModelRunnerOutput | None:
+        """``execute_model`` under ``TT_SCHED_DECODE_GROUPS`` (decode_groups):
+        the scheduler hands one group a decode step, none of whose requests is
+        in flight, so a decode step drains nothing (the group's last step was
+        read back before it was scheduled again, and its tokens are applied
+        here) and is submitted as a deferred output, resolved by the generator
+        when the group leaves the pipeline; a prefill step drains every pending
+        step first and hands the model each row's group."""
+        self.async_decode.apply_ready_completed_decode_steps()
+        prompt = self._is_prompt_step(scheduler_output)
+        scheduled = set(scheduler_output.num_scheduled_tokens)
+        clash = scheduled & self._pending_async_req_ids()
+        if prompt or clash:
+            if clash and not prompt:
+                logger.warning(
+                    "decode groups: %d scheduled request(s) still in flight; draining",
+                    len(clash),
+                )
+            self.async_decode.wait_for_all_pending_async_steps()
+        model_input = self.build_model_input(
+            scheduler_output, None, drain_on_layout_change=False
+        )
+        if model_input is None:
+            return EMPTY_MODEL_RUNNER_OUTPUT
+        is_decode = model_input.prompt_lens is None
+        if is_decode:
+            wrapper = self.async_decode.submit_async_non_dp_decode(
+                model_input, steady_decode_fast_path=False
+            )
+            self._pending_samples.append(
+                partial(
+                    self._finish_async_decode,
+                    wrapper=wrapper,
+                    model_input=model_input,
+                    lane_total=None,
+                )
+            )
+            return None
+        groups = decode_groups.groups_of(scheduler_output) or {}
+        num_reqs = self.input_batch.num_reqs
+        self._prefill_decode_groups = [
+            groups.get(req_id, -1) for req_id in self.input_batch.req_ids[:num_reqs]
+        ]
+        try:
+            fwd = self._forward_with_model_input(model_input)
+        finally:
+            self._prefill_decode_groups = None
         self._pending_samples.append(partial(self._finish_nondp_sync, fwd=fwd))
         return None
 
@@ -1995,6 +2092,11 @@ class TTModelRunner:
                     empty_slots.append(dp_rank * stride + i)
         if empty_slots is not None:
             kwargs["empty_slots"] = list(empty_slots)
+        if getattr(self, "_prefill_decode_groups", None) is not None:
+            # TT_SCHED_DECODE_GROUPS: each row's decode group (the scheduler's)
+            groups = self._prefill_decode_groups
+            assert all(g >= 0 for g in groups), groups
+            kwargs["decode_groups"] = list(self._prefill_decode_groups)
 
         if self.request_specific_rope:
             tt_out, rope_deltas = self.model.prefill_forward(**kwargs)
