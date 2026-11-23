@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+import itertools
 import os
 from collections import deque
 from collections.abc import Mapping
@@ -56,8 +57,25 @@ KNOWN_SCHED_FLAGS = frozenset(
         "TT_SCHED_DEFER_FINAL",
         "TT_SCHED_RELEASE_FIRST",
         "TT_SCHED_FINAL_STEP",
+        "TT_SCHED_PREFILL_WAVE",
     }
 )
+
+
+def prefill_wave_admit(environ: Mapping[str, str] | None = None) -> int | None:
+    """``TT_SCHED_PREFILL_WAVE=<n>``: how many new whole prompts an aligned-chunk
+    prefill step may admit (``TTScheduler._aligned_admit``); ``None`` when unset
+    (one, the stock rule). For a generator that streams a call's prompts through
+    its pipeline stages as one wave (the PP4 generator's
+    ``TT_V41_PP4_PREFILL_WAVE``)."""
+    env = os.environ if environ is None else environ
+    raw = env.get("TT_SCHED_PREFILL_WAVE")
+    if raw is None or raw == "":
+        return None
+    n = int(raw)
+    if n < 1:
+        raise ValueError(f"TT_SCHED_PREFILL_WAVE={raw}: at least 1")
+    return n
 
 
 def check_sched_flags(environ: Mapping[str, str] | None = None) -> None:
@@ -153,6 +171,20 @@ class TTScheduler(AsyncScheduler):
         # from one decode step; needs the deferred finals and the generator's
         # parking off.
         sched_final_step.check_agreement(defer_enabled=self._defer is not None)
+        # TT_SCHED_PREFILL_WAVE (prefill_wave_admit): an aligned-chunk prefill
+        # step admits up to n whole prompts at once; None unless the variable
+        # is set (one a step, as before). Refused with the deferred finals,
+        # which admit one request a step by design.
+        self._wave_admit = prefill_wave_admit()
+        if self._wave_admit is not None:
+            if self._defer is not None:
+                raise ValueError(
+                    "TT_SCHED_PREFILL_WAVE and TT_SCHED_DEFER_FINAL do not compose"
+                )
+            logger.info(
+                "TT scheduler prefill wave: up to %d whole prompts a prefill step",
+                self._wave_admit,
+            )
         if self._defer is not None:
             if self._interleave is not None:
                 raise ValueError("TT_SCHED_DEFER_FINAL and TT_SCHED_INTERLEAVE do not compose")
@@ -379,7 +411,9 @@ class TTScheduler(AsyncScheduler):
                 if saved_skipped is not None:
                     self.skipped_waiting = create_request_queue(self.policy)
             else:
-                self.max_num_running_reqs = min(self.max_num_running_reqs, 1)
+                self.max_num_running_reqs = min(
+                    self.max_num_running_reqs, self._aligned_admit()
+                )
         try:
             result = super().schedule()
         finally:
@@ -394,6 +428,30 @@ class TTScheduler(AsyncScheduler):
             self.running.extend(pure_decodes)
             self.max_num_running_reqs = saved_max
         return result
+
+    def _aligned_admit(self) -> int:
+        """New requests an aligned-chunk prefill step with no partial prefill
+        admits: one (the stock rule), or under ``TT_SCHED_PREFILL_WAVE=<n>`` the
+        longest head of the waiting queues, in the base scheduler's order (the
+        blocked queue first, FCFS), of at most ``n`` requests whose remaining
+        prompt tokens fit the step's token budget together. Every one then fits
+        whole, so no prompt is split and every chunk still starts at a multiple
+        of the budget; at least one, so a prompt longer than the budget is still
+        admitted (and chunked) as before."""
+        n = getattr(self, "_wave_admit", None)
+        if not n:
+            return 1
+        budget = self.max_num_scheduled_tokens
+        skipped = getattr(self, "skipped_waiting", None)
+        queues = [q for q in (skipped, self.waiting) if q]
+        k, total = 0, 0
+        for request in itertools.islice(itertools.chain(*queues), n):
+            need = request.num_tokens - request.num_computed_tokens
+            if k and total + need > budget:
+                break
+            total += need
+            k += 1
+        return max(k, 1)
 
     def _schedule_prefill_deferred(self) -> SchedulerOutput:
         """``_schedule_prefill_only`` under ``TT_SCHED_DEFER_FINAL`` (sched_defer_final): the base scheduler sees,
