@@ -59,6 +59,8 @@ KNOWN_SCHED_FLAGS = frozenset(
         "TT_SCHED_FINAL_STEP",
         "TT_SCHED_PREFILL_WAVE",
         "TT_SCHED_DECODE_GROUPS",
+        # read by the runner's InputBatch (input_batch.prompt_array_enabled)
+        "TT_SCHED_PROMPT_ARRAY",
     }
 )
 

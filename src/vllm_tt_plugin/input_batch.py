@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 
+import os
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -21,6 +23,7 @@ from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.worker.block_table import MultiGroupBlockTable
 from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
+from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.logprobs import build_device_logprobs
 from vllm_tt_plugin.model_input import (
     TTModelInput,
@@ -47,6 +50,42 @@ SEED_NONE_SENTINEL = -1
 # Can't use -1 because SamplingParams.logprobs=-1 means "all vocab logprobs".
 # although -1 gets remapped before writing to SamplingInputBatch.num_logprobs
 LOGPROBS_NONE_SENTINEL = -2
+
+logger = init_tt_logger(__name__)
+
+# TT_SCHED_PROMPT_ARRAY=1: each request's prompt ids
+# are kept as an int32 array on its CachedRequestState (this attribute), made
+# the first time the request enters the persistent batch, so a re-add copies an
+# array instead of converting the prompt's Python list. Under the decode groups
+# (TT_SCHED_DECODE_GROUPS) the runner removes and re-adds a group of requests
+# every decode call, and at 64K the conversion of eight 65,540-id lists was
+# 10.9 ms of the 15.4 ms between two calls. The bytes written are the same.
+PROMPT_ARRAY_ENV = "TT_SCHED_PROMPT_ARRAY"
+PROMPT_ARRAY_ATTR = "_tt_prompt_ids_array"
+
+
+def prompt_array_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """``TT_SCHED_PROMPT_ARRAY``: "1" on; unset, empty or "0" off."""
+    env = os.environ if environ is None else environ
+    raw = env.get(PROMPT_ARRAY_ENV, "").strip()
+    if raw in ("", "0"):
+        return False
+    if raw == "1":
+        return True
+    raise ValueError(f"{PROMPT_ARRAY_ENV}={raw!r}: 1, 0 or unset")
+
+
+def prompt_ids_array(request: CachedRequestState, dtype: Any) -> np.ndarray:
+    """The request's prompt ids as an array of ``dtype``, kept on the request.
+    Rebuilt if the kept array's dtype or length no longer matches the list,
+    which stays the source of truth."""
+    ids = request.prompt_token_ids
+    assert ids is not None, "prompt_embeds are not supported for TT"
+    arr = getattr(request, PROMPT_ARRAY_ATTR, None)
+    if arr is None or arr.dtype != dtype or arr.shape[0] != len(ids):
+        arr = np.asarray(ids, dtype=dtype)
+        setattr(request, PROMPT_ARRAY_ATTR, arr)
+    return arr
 
 
 def build_cached_request_state(new_req_data) -> CachedRequestState:
@@ -253,6 +292,16 @@ class InputBatch:
         # from slot j after condense.  Identity when nothing moved.
         self._slot_remap = torch.arange(max_num_reqs, dtype=torch.int32)
 
+        # TT_SCHED_PROMPT_ARRAY: a re-added request's prompt ids are copied
+        # from an array kept on its state (``prompt_ids_array``).
+        self.prompt_array = prompt_array_enabled()
+        if self.prompt_array:
+            logger.info(
+                "%s=1: each request's prompt ids are kept as an int32 array; "
+                "a re-add into the persistent batch copies the array",
+                PROMPT_ARRAY_ENV,
+            )
+
     def pop_slot_remap(self) -> torch.Tensor:
         """Return pending slot remap and reset to identity."""
         remap = self._slot_remap
@@ -309,7 +358,12 @@ class InputBatch:
         assert prompt_token_ids is not None, "prompt_embeds are not supported for TT"
         num_prompt_tokens = len(prompt_token_ids)
         self.num_prompt_tokens[req_index] = num_prompt_tokens
-        self.token_ids_cpu[req_index, :num_prompt_tokens] = prompt_token_ids
+        if self.prompt_array:
+            self.token_ids_cpu[req_index, :num_prompt_tokens] = prompt_ids_array(
+                request, self.token_ids_cpu.dtype
+            )
+        else:
+            self.token_ids_cpu[req_index, :num_prompt_tokens] = prompt_token_ids
         start_idx = num_prompt_tokens
         end_idx = start_idx + len(request.output_token_ids)
         self.token_ids_cpu[req_index, start_idx:end_idx] = request.output_token_ids
