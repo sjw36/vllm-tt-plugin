@@ -61,8 +61,35 @@ KNOWN_SCHED_FLAGS = frozenset(
         "TT_SCHED_DECODE_GROUPS",
         # read by the runner's InputBatch (input_batch.prompt_array_enabled)
         "TT_SCHED_PROMPT_ARRAY",
+        "TT_SCHED_SKIP_ALL_TOKEN_IDS",
     }
 )
+
+SKIP_ALL_TOKEN_IDS_ENV = "TT_SCHED_SKIP_ALL_TOKEN_IDS"
+
+
+def skip_all_token_ids_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """``TT_SCHED_SKIP_ALL_TOKEN_IDS=1``: the scheduler output carries no copy
+    of a running request's token ids (``CachedRequestData.all_token_ids``).
+
+    The base scheduler copies ``req.all_token_ids`` for every scheduled request
+    that was not scheduled in the step before, for a model runner that dropped
+    it from its persistent batch and re-adds it from the copy. Under
+    ``TT_SCHED_DECODE_GROUPS`` the groups are scheduled in turn, so that is
+    every request of every decode step: eight copies of the prompt and output
+    ids a step, ~0.9 ms at 64K context plus their release a few steps later
+    on. The TT runner never reads the field (it re-adds a
+    request from its own ``CachedRequestState``), so with the switch on the
+    running requests are not copied; a request resumed from preemption still
+    is, as in the base. Unset or empty: off. ``1``: on. Anything else raises.
+    """
+    env = os.environ if environ is None else environ
+    raw = env.get(SKIP_ALL_TOKEN_IDS_ENV)
+    if raw is None or raw == "":
+        return False
+    if raw != "1":
+        raise ValueError(f"{SKIP_ALL_TOKEN_IDS_ENV}={raw}: only 1 (or unset)")
+    return True
 
 
 def prefill_wave_admit(environ: Mapping[str, str] | None = None) -> int | None:
@@ -212,6 +239,18 @@ class TTScheduler(AsyncScheduler):
         self._release = ReleaseFirstPolicy.from_env(defer_enabled=self._defer is not None)
         if self._release is not None:
             logger.info("TT scheduler first-token release: %s", self._release.describe())
+        # TT_SCHED_SKIP_ALL_TOKEN_IDS (skip_all_token_ids_enabled): no copy of
+        # a running request's token ids in the scheduler output; False unless
+        # the variable is 1.
+        self._skip_all_token_ids = skip_all_token_ids_enabled()
+        if self._skip_all_token_ids:
+            logger.info(
+                "%s=1: the scheduler output carries no copy of a running "
+                "request's token ids (all_token_ids; resumed requests keep "
+                "theirs); scheduler from %s",
+                SKIP_ALL_TOKEN_IDS_ENV,
+                __file__,
+            )
 
     def set_forced_mode(self, mode: TTSchedulingMode) -> None:
         self._forced_mode = mode
@@ -230,6 +269,27 @@ class TTScheduler(AsyncScheduler):
     def _release_policy(self):
         """The first-token release policy, or None (as above)."""
         return getattr(self, "_release", None)
+
+    def _make_cached_request_data(self, running_reqs, resumed_reqs, *args, **kwargs):
+        """The base's, with ``TT_SCHED_SKIP_ALL_TOKEN_IDS`` copying no running
+        request's ``all_token_ids``.
+
+        The base copies a request's token ids when its id is not in
+        ``prev_step_scheduled_req_ids``; for the call the running requests'
+        ids are added to that set, so every other field is the base's own and
+        a resumed request is copied as before. The set is restored after the
+        call: ``schedule`` replaces its contents with this step's ids next.
+        """
+        base = super()._make_cached_request_data
+        if not getattr(self, "_skip_all_token_ids", False) or not running_reqs:
+            return base(running_reqs, resumed_reqs, *args, **kwargs)
+        prev = self.prev_step_scheduled_req_ids
+        running_ids = {req.request_id for req in running_reqs}
+        self.prev_step_scheduled_req_ids = prev | running_ids
+        try:
+            return base(running_reqs, resumed_reqs, *args, **kwargs)
+        finally:
+            self.prev_step_scheduled_req_ids = prev
 
     def _has_pending_prefill(self) -> bool:
         """Whether any request still needs prefill work.
