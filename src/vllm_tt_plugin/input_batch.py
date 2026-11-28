@@ -88,6 +88,51 @@ def prompt_ids_array(request: CachedRequestState, dtype: Any) -> np.ndarray:
     return arr
 
 
+# TT_SCHED_BLOCK_ARRAY: a re-added request's block-table row
+# is written from int32 arrays kept on its CachedRequestState, one a KV-cache
+# group, instead of converting its block-id lists. Under the decode groups the
+# runner re-adds a group of requests every decode call, and at 64K context the
+# conversion of each request's ~1,000-entry lists was ~0.3 ms of the ~4.2 ms
+# between two calls. The values written are the same.
+BLOCK_ARRAY_ENV = "TT_SCHED_BLOCK_ARRAY"
+BLOCK_ARRAY_ATTR = "_tt_block_ids_arrays"
+
+
+def block_array_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """``TT_SCHED_BLOCK_ARRAY``: "1" on; unset, empty or "0" off."""
+    env = os.environ if environ is None else environ
+    raw = env.get(BLOCK_ARRAY_ENV, "").strip()
+    if raw in ("", "0"):
+        return False
+    if raw == "1":
+        return True
+    raise ValueError(f"{BLOCK_ARRAY_ENV}={raw!r}: 1, 0 or unset")
+
+
+def block_ids_arrays(request: CachedRequestState) -> tuple[np.ndarray, ...]:
+    """The request's block ids as int32 arrays, one a KV-cache group, kept on
+    the request with the list each was made from.
+
+    The lists stay the source of truth. The runner only extends a request's
+    lists (``apply_cached_req_state_update``) or replaces them (a resume from
+    preemption), so a kept array is reused while its list is the same object
+    and no longer than the list, extended by the list's new tail, and rebuilt
+    whole when the list is another object or shorter.
+    """
+    kept = getattr(request, BLOCK_ARRAY_ATTR, None) or ()
+    out = []
+    for g, ids in enumerate(request.block_ids):
+        src, arr = kept[g] if g < len(kept) else (None, None)
+        if src is not ids or arr is None or arr.shape[0] > len(ids):
+            arr = np.asarray(ids, dtype=np.int32)
+        elif arr.shape[0] < len(ids):
+            tail = np.asarray(ids[arr.shape[0] :], dtype=np.int32)
+            arr = np.concatenate([arr, tail])
+        out.append((ids, arr))
+    setattr(request, BLOCK_ARRAY_ATTR, out)
+    return tuple(arr for _, arr in out)
+
+
 def build_cached_request_state(new_req_data) -> CachedRequestState:
     """Build a ``CachedRequestState`` for one newly-scheduled request.
 
@@ -301,6 +346,19 @@ class InputBatch:
                 "a re-add into the persistent batch copies the array",
                 PROMPT_ARRAY_ENV,
             )
+        # TT_SCHED_BLOCK_ARRAY: a re-added request's block-table row is
+        # written from arrays kept on its state (``block_ids_arrays``); the
+        # stock path where a group's kernel block size differs from its
+        # allocation block size (hybrid blocks).
+        self.block_array = block_array_enabled() and not any(
+            bt.use_hybrid_blocks for bt in self.block_table.block_tables
+        )
+        if self.block_array:
+            logger.info(
+                "%s=1: each request's block ids are kept as int32 arrays; "
+                "a re-add into the persistent batch copies the arrays",
+                BLOCK_ARRAY_ENV,
+            )
 
     def pop_slot_remap(self) -> torch.Tensor:
         """Return pending slot remap and reset to identity."""
@@ -371,7 +429,14 @@ class InputBatch:
         self.num_tokens[req_index] = request.num_tokens
 
         self.num_computed_tokens_cpu[req_index] = request.num_computed_tokens
-        self.block_table.add_row(request.block_ids, req_index)
+        if self.block_array:
+            arrays = block_ids_arrays(request)
+            for bt, arr in zip(self.block_table.block_tables, arrays, strict=True):
+                n = arr.shape[0]
+                bt.block_table.np[req_index, :n] = arr
+                bt.num_blocks_per_row[req_index] = n
+        else:
+            self.block_table.add_row(request.block_ids, req_index)
 
         # Sampling-related.
         sampling_params = request.sampling_params

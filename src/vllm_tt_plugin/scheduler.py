@@ -62,6 +62,8 @@ KNOWN_SCHED_FLAGS = frozenset(
         # read by the runner's InputBatch (input_batch.prompt_array_enabled)
         "TT_SCHED_PROMPT_ARRAY",
         "TT_SCHED_SKIP_ALL_TOKEN_IDS",
+        # read by the runner's InputBatch (input_batch.block_array_enabled)
+        "TT_SCHED_BLOCK_ARRAY",
     }
 )
 

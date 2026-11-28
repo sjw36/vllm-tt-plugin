@@ -85,6 +85,7 @@ def test_known_flags_pass_and_unknown_ones_raise():
         "TT_SCHED_DECODE_GROUPS",
         "TT_SCHED_PROMPT_ARRAY",
         "TT_SCHED_SKIP_ALL_TOKEN_IDS",
+        "TT_SCHED_BLOCK_ARRAY",
     } == KNOWN_SCHED_FLAGS
     with pytest.raises(ValueError, match="TT_SCHED_ADMISSION_GROUP"):
         check_sched_flags(
