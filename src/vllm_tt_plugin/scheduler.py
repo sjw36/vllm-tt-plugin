@@ -16,6 +16,7 @@ from vllm.v1.request import Request
 from vllm_tt_plugin import decode_groups, sched_events
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin import sched_defer_final, sched_final_step
+from vllm_tt_plugin.sched_cohort import CohortPolicy
 from vllm_tt_plugin.sched_defer_final import DeferFinalPolicy
 from vllm_tt_plugin.sched_interleave import InterleavePolicy
 from vllm_tt_plugin.sched_release_first import ReleaseFirstPolicy
@@ -64,6 +65,7 @@ KNOWN_SCHED_FLAGS = frozenset(
         "TT_SCHED_SKIP_ALL_TOKEN_IDS",
         # read by the runner's InputBatch (input_batch.block_array_enabled)
         "TT_SCHED_BLOCK_ARRAY",
+        "TT_SCHED_COHORT_FIRST",
     }
 )
 
@@ -241,6 +243,23 @@ class TTScheduler(AsyncScheduler):
         self._release = ReleaseFirstPolicy.from_env(defer_enabled=self._defer is not None)
         if self._release is not None:
             logger.info("TT scheduler first-token release: %s", self._release.describe())
+        # TT_SCHED_COHORT_FIRST (sched_cohort): a cohort's first tokens held until
+        # its whole prefill is done, then decoded together, admission held while a
+        # cohort decodes; None unless the variable is set. It composes with the
+        # prefill wave and the decode groups and with neither of the deferred
+        # finals' policies (it is their sequence for a waved, grouped generator).
+        self._cohort = CohortPolicy.from_env(max_num_seqs=self.max_num_running_reqs)
+        if self._cohort is not None:
+            if self._defer is not None or self._interleave is not None:
+                raise ValueError(
+                    "TT_SCHED_COHORT_FIRST does not compose with "
+                    "TT_SCHED_DEFER_FINAL or TT_SCHED_INTERLEAVE"
+                )
+            logger.info(
+                "TT scheduler cohort first tokens: %s; scheduler from %s",
+                self._cohort.describe(),
+                __file__,
+            )
         # TT_SCHED_SKIP_ALL_TOKEN_IDS (skip_all_token_ids_enabled): no copy of
         # a running request's token ids in the scheduler output; False unless
         # the variable is 1.
@@ -271,6 +290,20 @@ class TTScheduler(AsyncScheduler):
     def _release_policy(self):
         """The first-token release policy, or None (as above)."""
         return getattr(self, "_release", None)
+
+    @property
+    def _cohort_policy(self):
+        """The cohort first-token policy, or None (as above)."""
+        return getattr(self, "_cohort", None)
+
+    def _cohort_can_join(self) -> bool:
+        """``TT_SCHED_COHORT_FIRST``: whether a waiting request may still join the
+        open cohort (a slot free and admission not held), read at output time."""
+        cohort = self._cohort_policy
+        waiting = bool(self.waiting) or bool(getattr(self, "skipped_waiting", False))
+        if not waiting or len(self.running) >= self.max_num_running_reqs:
+            return False
+        return cohort is None or cohort.admission_open()
 
     def _make_cached_request_data(self, running_reqs, resumed_reqs, *args, **kwargs):
         """The base's, with ``TT_SCHED_SKIP_ALL_TOKEN_IDS`` copying no running
@@ -375,6 +408,18 @@ class TTScheduler(AsyncScheduler):
         # decode step first (TT_SCHED_INTERLEAVE: a bounded burst of the
         # running decodes between prefills).
         if has_pending_prefill:
+            cohort = self._cohort_policy
+            if cohort is not None:
+                # TT_SCHED_COHORT_FIRST: while a released cohort decodes, admit
+                # nothing; a decode step that finds nothing ready is an empty
+                # step (the engine pops its batch queue), never a prefill.
+                waiting = bool(self.waiting) or bool(
+                    getattr(self, "skipped_waiting", False)
+                )
+                partial = any(r.is_prefill_chunk for r in self.running)
+                if cohort.admission_held(waiting, partial):
+                    result = self._schedule_decode_only()
+                    return self._finalize_scheduler_output(result)
             if self._prefer_decode(has_running_decode):
                 result = self._schedule_decode_only()
                 if result.total_num_scheduled_tokens > 0:
@@ -383,6 +428,12 @@ class TTScheduler(AsyncScheduler):
                 # and prefill as before
                 self._finalize_scheduler_output(result)
             prefill_result = self._schedule_prefill_only()
+            if (
+                cohort is not None
+                and cohort.open
+                and prefill_result.total_num_scheduled_tokens == 0
+            ):
+                cohort.stuck = True  # nothing can join: release what is held
             # If prefill cannot make progress (e.g. KV pressure), do not stall
             # decode. Fall back to decode-only so running requests can advance
             # and free capacity for a later prefill admission.
@@ -392,8 +443,9 @@ class TTScheduler(AsyncScheduler):
             return self._finalize_scheduler_output(prefill_result)
 
         # No pending prefill work in default mode: run decode-only naturally
-        # (under TT_SCHED_DECODE_GROUPS, one group: _schedule_decode_only).
-        if self._group_policy is not None:
+        # (under TT_SCHED_DECODE_GROUPS, one group, and under
+        # TT_SCHED_COHORT_FIRST without the open cohort: _schedule_decode_only).
+        if self._group_policy is not None or self._cohort_policy is not None:
             result = self._schedule_decode_only()
             return self._finalize_scheduler_output(result)
         result = super().schedule()
@@ -455,6 +507,8 @@ class TTScheduler(AsyncScheduler):
         # Count scheduled work, not schedule() calls: every path ends here.
         if self._group_policy is not None:
             self._group_policy.observe(scheduler_output)
+        if self._cohort_policy is not None:
+            self._cohort_policy.observe(scheduler_output)
         if self._interleave is not None:
             self._interleave.observe(scheduler_output, self.requests, len(self.waiting))
         if self._defer_policy is not None:
@@ -645,13 +699,27 @@ class TTScheduler(AsyncScheduler):
         # TT_SCHED_DECODE_GROUPS: only the chosen group's requests are visible
         # (decode_groups.DecodeGroupPolicy.pick: none in flight); the others
         # are hidden as the partial prefills are, and the running order kept.
+        # TT_SCHED_COHORT_FIRST: the open cohort's members are hidden from every
+        # decode step until their release (sched_cohort).
         groups = self._group_policy
-        order = list(self.running) if groups is not None else None
-        hidden_decodes: list[Request] = []
+        cohort = self._cohort_policy
+        held_ids = cohort.hidden() if cohort is not None else set()
+        held = [
+            r
+            for r in self.running
+            if not r.is_prefill_chunk and r.request_id in held_ids
+        ]
+        order = list(self.running) if groups is not None or held else None
+        hidden_decodes: list[Request] = list(held)
         if groups is not None:
-            decodes = [r for r in self.running if not r.is_prefill_chunk]
+            held_set = set(map(id, held))
+            decodes = [
+                r
+                for r in self.running
+                if not r.is_prefill_chunk and id(r) not in held_set
+            ]
             chosen = groups.pick(decodes)
-            hidden_decodes = [r for r in decodes if r not in chosen]
+            hidden_decodes += [r for r in decodes if r not in chosen]
 
         saved_waiting = self.waiting
         saved_skipped = getattr(self, "skipped_waiting", None)
@@ -670,6 +738,8 @@ class TTScheduler(AsyncScheduler):
             hidden = {r.request_id for r in partial_prefills}
             leaked = hidden.intersection(result.num_scheduled_tokens)
             assert not leaked, f"partial prefill(s) in a decode step: {leaked}"
+            early = held_ids.intersection(result.num_scheduled_tokens)
+            assert not early, f"held cohort member(s) in a decode step: {early}"
         finally:
             if self.waiting:
                 saved_waiting.prepend_requests(self.waiting)
@@ -718,7 +788,29 @@ class TTScheduler(AsyncScheduler):
         return self._intercept_outputs(outputs)
 
     def _intercept_outputs(self, outputs: dict) -> dict:
-        """``TT_SCHED_RELEASE_FIRST``: the first tokens of a draining cohort held and released in groups."""
+        """``TT_SCHED_RELEASE_FIRST``: the first tokens of a draining cohort held and released in groups.
+        ``TT_SCHED_COHORT_FIRST``: the open cohort's outputs held until its whole
+        prefill is done (sched_cohort)."""
+        cohort = self._cohort_policy
+        if cohort is not None:
+            record = cohort.intercept(outputs, self._cohort_can_join())
+            if record is not None:
+                logger.info(
+                    "TT cohort release: cohort %d, %d first tokens together (%s); "
+                    "held mean %.3f s, max %.3f s; %d members still to prefill; "
+                    "admission held %.3f s before it",
+                    record["cohort"],
+                    record["outputs"],
+                    record["reason"],
+                    record["held_mean_s"],
+                    record["held_max_s"],
+                    record["still_expected"],
+                    record["admission_held_s"],
+                )
+                if sched_events.enabled():
+                    sched_events.emit(
+                        "release", n=record["outputs"], groups=record["cohort"]
+                    )
         release = self._release_policy
         if release is not None:
             defer = self._defer_policy
@@ -731,6 +823,8 @@ class TTScheduler(AsyncScheduler):
     def _free_request(self, request: Request, *args, **kwargs):
         if self._group_policy is not None:
             self._group_policy.drop(request.request_id)
+        if self._cohort_policy is not None:
+            self._cohort_policy.drop(request.request_id)
         if sched_events.enabled():
             sched_events.emit(
                 "finish",
